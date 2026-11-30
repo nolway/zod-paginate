@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.2.0](https://github.com/nolway/zod-paginate/compare/v2.1.0...v2.2.0) (2026-11-30)
+
+
+### Features
+
+* stabilize array handling ([98462ac](https://github.com/nolway/zod-paginate/commit/98462acfe7b2031fd9eb5b47f27d01c67bb0135b))
+
+
+### Bug Fixes
+
+* handle array and nullable ([f3aba01](https://github.com/nolway/zod-paginate/commit/f3aba015b43c716e74774c38d86c2915aaa8f120))
+
 ## [2.1.0](https://github.com/nolway/zod-paginate/compare/v2.0.13...v2.1.0) (2026-11-25)
 
 
