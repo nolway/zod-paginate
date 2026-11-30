@@ -498,7 +498,9 @@ Repeat the `filter` param:
 { filter: ["id:$gt:10", "id:$lt:100"] }
 ```
 
-Runtime validation enforces: field allowlist (`filterable`), operator allowlist per field (`ops`), and value type compatibility.
+Runtime validation enforces: field allowlist (`filterable`), operator allowlist per field (`ops`), and value type compatibility (including every `$in` value). `$eq` values are cast from the field type: on a `string` field `name:$eq:007` stays `"007"`, on a `number` field `id:10` becomes `10`. Malformed entries are rejected, never ignored; issues point at the entry (`path: ["filter", index]` / `["group", index]`).
+
+Conditions are combined in query order, left to right: `a`, `$or:b`, `c` gives `(a OR b) AND c`. Use groups to change the precedence.
 
 ## Filter groups
 
@@ -524,7 +526,7 @@ Available keys:
 - `join` — how this group joins its parent (`$and` or `$or`)
 - `op` — default join for this group's children (optional)
 
-Rules: root group id is always `"0"`. `parent` and `join` are forbidden on group `0`. Cycles are rejected. Child groups are resolved in numeric order.
+Rules: root group id is always `"0"`. `parent` and `join` are forbidden on group `0`. A `parent` must be `0`, a defined group or a group used by a filter. A group without any condition is rejected. Cycles are rejected. Child groups are resolved in numeric order.
 
 **Example:** `(status == active OR status == postponed) AND (id > 10)`
 

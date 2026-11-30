@@ -44,16 +44,18 @@ export type Path<T, D extends number = 5> = D extends 0
 /**
  * Given a type T and a dot notation path P, resolve the type at that path.
  * For example, for T = { a: { b: string }, c: number } and P = "a.b", we would get string.
+ * Distributes over unions, so it goes through optional / nullable objects, arrays (of arrays)
+ * and union variants (a key present in only some variants resolves from those variants).
  */
-export type PathValue<T, P extends string> = P extends `${infer K}.${infer Rest}`
-  ? K extends keyof T
-    ? T[K] extends readonly (infer E)[]
-      ? PathValue<E, Rest>
-      : PathValue<T[K], Rest>
-    : never
-  : P extends keyof T
-    ? T[P]
-    : never;
+export type PathValue<T, P extends string> = T extends readonly (infer E)[]
+  ? PathValue<E, P>
+  : P extends `${infer K}.${infer Rest}`
+    ? K extends keyof T
+      ? PathValue<T[K], Rest>
+      : never
+    : P extends keyof T
+      ? T[P]
+      : never;
 
 /**
  * Like `Path` but excludes intermediate object keys — only leaf paths are produced.
@@ -385,7 +387,7 @@ function tryZodUnwrap(v: unknown): z.ZodType | undefined {
 }
 
 /** Duck-typed: read `def.type` (e.g. "optional", "nullable", "array") from a Zod schema. */
-function getZodDefType(v: unknown): string | undefined {
+export function getZodDefType(v: unknown): string | undefined {
   if (!isPlainObject(v)) return undefined;
   const def = getProp(v, 'def') ?? getProp(v, '_def');
   if (!isPlainObject(def)) return undefined;
@@ -1359,19 +1361,30 @@ export function select<
     // Extra fields are validated (and transformed) once by the outer object below;
     // re-parsing them would run non-idempotent transforms twice.
     const extraKeys = Object.keys(extraShape);
+    const extraKeySet = new Set(extraKeys);
     const forwardIssues = (issues: z.core.$ZodIssue[], ctx: z.RefinementCtx): void => {
       for (const issue of issues) {
         ctx.addIssue({ code: 'custom', message: issue.message, path: issue.path });
       }
     };
+    // Zod skips refinements once the object has issues: still validate `select` when only
+    // extra fields failed, so both sides are reported in a single ZodError.
+    const onlyExtraFieldIssues = (payload: z.core.ParsePayload): boolean =>
+      payload.issues.every((issue) => {
+        const key = issue.path?.[0];
+        return typeof key === 'string' && extraKeySet.has(key);
+      });
 
     return z
       .object({ ...rootShape, ...extraShape })
       .catchall(z.unknown())
-      .superRefine((raw, ctx) => {
-        const baseResult = baseQueryParamsSchema.safeParse(raw);
-        if (!baseResult.success) forwardIssues(baseResult.error.issues, ctx);
-      })
+      .superRefine(
+        (raw, ctx) => {
+          const baseResult = baseQueryParamsSchema.safeParse(raw);
+          if (!baseResult.success) forwardIssues(baseResult.error.issues, ctx);
+        },
+        { when: onlyExtraFieldIssues },
+      )
       .transform((raw, ctx) => {
         const baseResult = baseQueryParamsSchema.safeParse(raw);
         if (!baseResult.success) {

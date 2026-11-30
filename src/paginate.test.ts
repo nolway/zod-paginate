@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, expectTypeOf, it } from 'vitest';
 import { z } from 'zod';
-import { paginate, type PaginateResult } from './paginate';
+import { paginate, type PaginateResult, type WhereNode } from './paginate';
+import { type PathValue } from './select';
 
 /**
  * Zod model used to validate Path<T> / projection / cursor type.
@@ -1741,18 +1742,18 @@ describe('paginate edge cases', () => {
     expect(result.success).toBe(false);
   });
 
-  /* ---- malformed group entry (no colon) silently ignored ---- */
+  /* ---- malformed group entry (no colon) is reported ---- */
 
-  it('ignores malformed group entries without colon', () => {
+  it('rejects malformed group entries without colon', () => {
     const { queryParamsSchema } = makeLimitOffset();
 
-    // entry without colon should be silently ignored
-    const parsed = queryParamsSchema().parse({
+    const result = queryParamsSchema().safeParse({
       filter: 'status:$eq:active',
       group: ['badentry'],
       limit: '10',
     });
-    expect(parsed.pagination.filters).toBeDefined();
+    expect(result.success).toBe(false);
+    expect(result.error?.issues[0]?.path).toEqual(['group', 0]);
   });
 
   /* ---- cursor mode ---- */
@@ -2279,27 +2280,23 @@ describe('filter and group preprocess normalization', () => {
 
   it('rejects filter entry without colon separator', () => {
     const { queryParamsSchema } = setup();
-    // "statusactive" has no colon — should be silently ignored (no field:dsl split)
-    const parsed = queryParamsSchema().parse({
+    const result = queryParamsSchema().safeParse({
       filter: ['statusactive', 'id:$gt:5'],
     });
 
-    // Only id filter should be parsed
-    expect(parsed.pagination.filters?.type).toBe('filter');
-    if (parsed.pagination.filters?.type === 'filter') {
-      expect(parsed.pagination.filters.field).toBe('id');
-    }
+    expect(result.success).toBe(false);
+    expect(result.error?.issues.map((i) => i.path)).toEqual([['filter', 0]]);
   });
 
   it('rejects group entry without colon separator', () => {
     const { queryParamsSchema } = setup();
-    const parsed = queryParamsSchema().parse({
+    const result = queryParamsSchema().safeParse({
       filter: ['status:$g:1:$eq:active', 'id:$g:2:$gt:10'],
       group: ['badentry', '1:parent:0'],
     });
 
-    // Should still work with the valid group entry
-    expect(parsed.pagination.filters).toBeTruthy();
+    expect(result.success).toBe(false);
+    expect(result.error?.issues.map((i) => i.path)).toEqual([['group', 0]]);
   });
 });
 
@@ -2557,5 +2554,322 @@ describe('responseSchema deep partial and nullable projection', () => {
     expect(v('items.id', { items: [{ id: 1 }] })).toBe(true);
     expect(v('items.id', { items: null })).toBe(false);
     expect(v('items.id', { items: [{}] })).toBe(false);
+  });
+});
+
+/* ---------------------------------- */
+/* Query DSL hardening                 */
+/* ---------------------------------- */
+
+describe('query DSL hardening', () => {
+  const Model = z.object({
+    id: z.number(),
+    name: z.string(),
+    createdAt: z.date(),
+    active: z.boolean(),
+  });
+
+  function make(): PaginateResult<typeof Model> {
+    return paginate({
+      paginationType: 'LIMIT_OFFSET',
+      dataSchema: Model,
+      selectable: ['id', 'name', 'createdAt', 'active'],
+      sortable: ['id', 'name'],
+      filterable: {
+        id: { type: 'number', ops: ['$eq', '$in', '$gt', '$btw', '$null'] },
+        name: { type: 'string', ops: ['$eq', '$in', '$ilike', '$sw', '$null'] },
+        createdAt: { type: 'date', ops: ['$eq', '$in', '$gt', '$btw', '$null'] },
+        active: { type: 'boolean', ops: ['$eq', '$null'] },
+      },
+      defaultLimit: 10,
+      maxLimit: 50,
+      defaultSelect: '*',
+    });
+  }
+
+  const schema = make().queryParamsSchema();
+
+  function filtersOf(query: Record<string, unknown>): WhereNode | undefined {
+    const result = schema.safeParse(query);
+    if (!result.success) throw new Error(result.error.message);
+    return result.data.pagination.filters;
+  }
+
+  function issuePaths(query: Record<string, unknown>): string[] {
+    const result = schema.safeParse(query);
+    return result.success ? [] : result.error.issues.map((issue) => issue.path.join('.'));
+  }
+
+  const f = (field: string, condition: Record<string, unknown>): Record<string, unknown> => ({
+    type: 'filter',
+    field,
+    condition: { group: '0', op: '$eq', ...condition },
+  });
+
+  describe('field names from the query never reach Object.prototype', () => {
+    it.each(['__proto__', 'constructor', 'hasOwnProperty', 'toString'])(
+      'filter on "%s" is a Zod issue, not a thrown TypeError',
+      (field) => {
+        expect(issuePaths({ filter: `${field}:$eq:x` })).toEqual(['filter.0']);
+      },
+    );
+  });
+
+  describe('filter AST', () => {
+    it('folds combinators in query order, across different fields', () => {
+      expect(filtersOf({ filter: ['name:$eq:a', 'id:$or:$eq:1', 'name:$eq:b'] })).toEqual({
+        type: 'and',
+        items: [
+          {
+            type: 'or',
+            items: [f('name', { value: 'a' }), f('id', { combinator: '$or', value: 1 })],
+          },
+          f('name', { value: 'b' }),
+        ],
+      });
+    });
+
+    it('uses query order to find the first condition of a group', () => {
+      expect(filtersOf({ filter: ['name:$eq:a', 'id:$g:1:$eq:1', 'name:$g:1:$or:$eq:b'] })).toEqual(
+        {
+          type: 'and',
+          items: [
+            f('name', { value: 'a' }),
+            {
+              type: 'or',
+              items: [
+                f('id', { group: '1', value: 1 }),
+                f('name', { group: '1', combinator: '$or', value: 'b' }),
+              ],
+            },
+          ],
+        },
+      );
+    });
+
+    it('rejects a group whose parent does not exist', () => {
+      const query = { filter: ['name:$g:1:$eq:a'], group: ['1:parent:5'] };
+      expect(issuePaths(query)).toEqual(['group']);
+      expect(schema.safeParse(query).error?.issues[0]?.message).toContain('unknown parent');
+    });
+
+    it('rejects an empty group instead of folding an always-true and([])', () => {
+      const query = { filter: ['name:$eq:a'], group: ['1:parent:0,join:$or'] };
+      expect(issuePaths(query)).toEqual(['group']);
+      expect(schema.safeParse(query).error?.issues[0]?.message).toContain('has no conditions');
+    });
+
+    it('applies the parent "op" to the children of a group without own conditions', () => {
+      expect(
+        filtersOf({
+          filter: ['name:$g:1:$eq:a', 'name:$g:2:$eq:b'],
+          group: ['0:op:$or', '1:parent:0', '2:parent:0'],
+        }),
+      ).toEqual({
+        type: 'or',
+        items: [f('name', { group: '1', value: 'a' }), f('name', { group: '2', value: 'b' })],
+      });
+    });
+  });
+
+  describe('values are typed from the field configuration', () => {
+    it.each(['123', '007', '2024', '-1'])('keeps "%s" as a string on a string field', (value) => {
+      expect(filtersOf({ filter: `name:$eq:${value}` })).toEqual(f('name', { value }));
+    });
+
+    it('casts the implicit $eq shorthand like an explicit $eq', () => {
+      expect(filtersOf({ filter: 'id:10' })).toEqual(f('id', { value: 10 }));
+      expect(filtersOf({ filter: 'name:007' })).toEqual(f('name', { value: '007' }));
+    });
+
+    it('keeps the negation of the "$not:value" shorthand', () => {
+      expect(filtersOf({ filter: 'name:$not:active' })).toEqual(
+        f('name', { not: true, value: 'active' }),
+      );
+    });
+
+    it.each(['id:$in:abc,def', 'id:$in:1,x', 'createdAt:$in:not-a-date'])(
+      'type-checks $in values (%s)',
+      (filter) => {
+        expect(issuePaths({ filter })).toEqual(['filter.0']);
+      },
+    );
+
+    it('accepts well-typed $in values', () => {
+      expect(filtersOf({ filter: 'id:$in:1,2' })).toEqual(
+        f('id', { op: '$in', value: ['1', '2'] }),
+      );
+    });
+
+    it.each(['name:$in:', 'name:$in:,', 'id:$in: , '])(
+      'rejects $in without values (%s)',
+      (filter) => {
+        expect(issuePaths({ filter })).toEqual(['filter.0']);
+      },
+    );
+
+    it('rejects $btw with more than two bounds', () => {
+      expect(issuePaths({ filter: 'id:$btw:1,2,3' })).toEqual(['filter.0']);
+    });
+
+    it.each(['2024-02-30', '2023-02-29', '2024-04-31', '2024-02-30T10:00:00Z'])(
+      'rejects the impossible calendar date %s',
+      (date) => {
+        expect(issuePaths({ filter: `createdAt:$gt:${date}` })).toEqual(['filter.0']);
+      },
+    );
+
+    it('accepts a leap day', () => {
+      expect(issuePaths({ filter: 'createdAt:$gt:2024-02-29' })).toEqual([]);
+    });
+  });
+
+  describe('malformed input is reported, not ignored', () => {
+    it.each(['name', ':$eq:a', 'name:', '  :$eq:a'])('rejects the filter entry "%s"', (filter) => {
+      expect(issuePaths({ filter })).toEqual(['filter.0']);
+    });
+
+    it.each(['1', 'x:parent:0', '1:parent', '1:joni:$or', '-1:parent:0'])(
+      'rejects the group entry "%s"',
+      (group) => {
+        expect(issuePaths({ filter: ['name:$g:1:$eq:a'], group })).toEqual(['group.0']);
+      },
+    );
+
+    it('rejects a filter when filterable is not configured, as a string or an array', () => {
+      const { queryParamsSchema } = paginate({
+        paginationType: 'LIMIT_OFFSET',
+        dataSchema: Model,
+        selectable: ['id', 'name'],
+        defaultLimit: 10,
+        maxLimit: 50,
+        defaultSelect: '*',
+      });
+      for (const filter of ['id:$eq:1', ['id:$eq:1']]) {
+        const result = queryParamsSchema().safeParse({ filter });
+        expect(result.error?.issues.map((issue) => issue.path)).toEqual([['filter', 0]]);
+      }
+    });
+  });
+
+  describe('page and sort', () => {
+    it('rejects page=0 (pages are 1-based)', () => {
+      expect(issuePaths({ page: '0' })).toEqual(['page']);
+      expect(issuePaths({ page: '1' })).toEqual([]);
+    });
+
+    it('accepts a sort direction in any case', () => {
+      const result = schema.safeParse({ sortBy: ['id:asc', 'name:Desc'] });
+      expect(result.data?.pagination.sortBy).toEqual([
+        { property: 'id', direction: 'ASC' },
+        { property: 'name', direction: 'DESC' },
+      ]);
+    });
+
+    it('rejects sortBy with extra segments', () => {
+      expect(issuePaths({ sortBy: 'id:ASC:junk' })).toEqual(['sortBy.0']);
+    });
+  });
+
+  describe('cursor on Zod 4 format schemas', () => {
+    it('coerces a z.int() cursor and accepts it in the responseSchema', () => {
+      const p = paginate({
+        paginationType: 'CURSOR',
+        dataSchema: z.object({ id: z.int(), name: z.string() }),
+        cursorProperty: 'id',
+        selectable: ['id', 'name'],
+        defaultLimit: 10,
+        maxLimit: 50,
+        defaultSelect: '*',
+      });
+      expect(p.queryParamsSchema().parse({ cursor: '5' }).pagination).toMatchObject({ cursor: 5 });
+      expect(
+        p.responseSchema.safeParse({
+          data: [{ id: 5 }],
+          pagination: { itemsPerPage: 10, cursor: 5 },
+        }).success,
+      ).toBe(true);
+    });
+
+    it('accepts a z.uuid() cursor in the query and the responseSchema', () => {
+      const p = paginate({
+        paginationType: 'CURSOR',
+        dataSchema: z.object({ id: z.uuid(), name: z.string() }),
+        cursorProperty: 'id',
+        selectable: ['id', 'name'],
+        defaultLimit: 10,
+        maxLimit: 50,
+        defaultSelect: '*',
+      });
+      const uuid = '3f0e2b8e-2d3c-4b5a-9c1d-7e6f5a4b3c2d';
+      expect(p.queryParamsSchema().parse({ cursor: uuid }).pagination).toMatchObject({
+        cursor: uuid,
+      });
+      expect(
+        p.responseSchema.safeParse({ data: [], pagination: { itemsPerPage: 10, cursor: uuid } })
+          .success,
+      ).toBe(true);
+    });
+  });
+
+  it('extra shape: reports errors from both the extra fields and pagination', () => {
+    const result = make()
+      .queryParamsSchema({ locale: z.enum(['en', 'fr']) })
+      .safeParse({ limit: '999', locale: 'de' });
+    const paths = result.error?.issues.map((issue) => issue.path.join('.')) ?? [];
+    expect(paths).toContain('locale');
+    expect(paths).toContain('limit');
+  });
+});
+
+describe('PathValue and filterable typing', () => {
+  interface Nested {
+    opt?: { a: string };
+    nul: { a: number } | null;
+    optItems?: { id: number }[];
+    matrix: { id: boolean }[][];
+  }
+  type Variant = { kind: 'video'; duration: number } | { kind: 'audio'; bitrate: number };
+
+  it('resolves through optional / nullable objects, arrays and union variants', () => {
+    expectTypeOf<PathValue<Nested, 'opt.a'>>().toEqualTypeOf<string>();
+    expectTypeOf<PathValue<Nested, 'nul.a'>>().toEqualTypeOf<number>();
+    expectTypeOf<PathValue<Nested, 'optItems.id'>>().toEqualTypeOf<number>();
+    expectTypeOf<PathValue<Nested, 'matrix.id'>>().toEqualTypeOf<boolean>();
+    expectTypeOf<PathValue<Variant, 'duration'>>().toEqualTypeOf<number>();
+    expectTypeOf<PathValue<Variant, 'kind'>>().toEqualTypeOf<'video' | 'audio'>();
+  });
+
+  it('accepts filterable fields nested in an optional object', () => {
+    const p = paginate({
+      paginationType: 'LIMIT_OFFSET',
+      dataSchema: z.object({ id: z.number(), opt: z.object({ a: z.string() }).optional() }),
+      selectable: ['id', 'opt.a'],
+      filterable: { 'opt.a': { type: 'string', ops: ['$eq'] } },
+      defaultSelect: '*',
+      defaultLimit: 10,
+      maxLimit: 10,
+    });
+    expect(p.queryParamsSchema().parse({ filter: 'opt.a:$eq:x' }).pagination.filters).toEqual({
+      type: 'filter',
+      field: 'opt.a',
+      condition: { group: '0', op: '$eq', value: 'x' },
+    });
+  });
+
+  it('accepts filterable fields of a single union variant', () => {
+    const p = paginate({
+      paginationType: 'LIMIT_OFFSET',
+      dataSchema: z.discriminatedUnion('kind', [
+        z.object({ kind: z.literal('video'), duration: z.number() }),
+        z.object({ kind: z.literal('audio'), bitrate: z.number() }),
+      ]),
+      selectable: ['kind', 'duration', 'bitrate'],
+      filterable: { duration: { type: 'number', ops: ['$gt'] } },
+      defaultSelect: '*',
+      defaultLimit: 10,
+      maxLimit: 10,
+    });
+    expect(p.queryParamsSchema().safeParse({ filter: 'duration:$gt:10' }).success).toBe(true);
   });
 });
