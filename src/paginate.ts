@@ -13,6 +13,7 @@ import {
   getOwnProp,
   getProp,
   getZodAtPath,
+  getZodDefType,
   type InferData,
   isPathCoveredBySelection,
   isPlainObject,
@@ -80,13 +81,14 @@ export type SortItem = z.infer<typeof SortItemSchema>;
 
 /**
  * Parse "field:ASC" into a SortItem.
- * The input must have a colon separating the field and direction, and the direction must be either "ASC" or "DESC" (case-insensitive).
+ * The input must have exactly one colon separating the field and direction, and the direction must be either "ASC" or "DESC" (case-insensitive).
  * */
 function parseSortItem(raw: string): SortItem {
-  const [propertyRaw, dirRaw] = raw.split(':');
-  const property = (propertyRaw ?? '').trim();
-  const direction = SortDirectionSchema.parse((dirRaw ?? '').trim());
-  return SortItemSchema.parse({ property, direction });
+  const parts = raw.split(':');
+  if (parts.length !== 2) throw new Error('expected "field:ASC" or "field:DESC"');
+  const [propertyRaw = '', dirRaw = ''] = parts;
+  const direction = SortDirectionSchema.parse(dirRaw.trim().toUpperCase());
+  return SortItemSchema.parse({ property: propertyRaw.trim(), direction });
 }
 
 /* ---------------------------------- */
@@ -386,31 +388,45 @@ function errorToMessage(e: unknown): string {
   return String(e);
 }
 
-function extractGroupDefs(q: Record<string, unknown>, onError?: ParseErrorHandler): GroupDefs {
+/** A repeatable query param (`?filter=a&filter=b`) as a list: a single value becomes a one-item list. */
+function toEntryList(value: unknown): unknown[] {
+  if (value === undefined) return [];
+  return Array.isArray(value) ? value : [value];
+}
+
+function extractGroupDefs(q: Record<string, unknown>, onError: ParseErrorHandler): GroupDefs {
   const defs: GroupDefs = {};
 
-  const raw: unknown = q.group;
-  if (!Array.isArray(raw)) return defs;
+  for (const [index, entry] of toEntryList(q.group).entries()) {
+    if (typeof entry !== 'string') {
+      onError(index, 'group entries must be strings');
+      continue;
+    }
+    const fail = (message: string): void => {
+      onError(index, `Invalid group "${entry}": ${message}`);
+    };
 
-  for (const [index, entry] of raw.entries()) {
-    if (typeof entry !== 'string') continue;
     // Format: "id:key:value,key:value"
     const colonIdx = entry.indexOf(':');
-    if (colonIdx === -1) continue;
+    if (colonIdx === -1) {
+      fail('expected "id:key:value,key:value"');
+      continue;
+    }
 
-    const idRaw = entry.slice(0, colonIdx).trim();
-    const propsRaw = entry.slice(colonIdx + 1).trim();
-
-    const parsedId = IntegerStringSchema.safeParse(idRaw);
-    if (!parsedId.success) continue;
+    const parsedId = IntegerStringSchema.safeParse(entry.slice(0, colonIdx).trim());
+    if (!parsedId.success) {
+      fail('group id must be a non-negative integer');
+      continue;
+    }
     const id = parsedId.data;
 
-    const current = defs[id] ?? {};
+    // Work on a copy so a failing entry leaves previous definitions of the same group untouched.
+    const current: GroupDef = { ...defs[id] };
 
     try {
-      for (const pair of propsRaw.split(',')) {
+      for (const pair of entry.slice(colonIdx + 1).split(',')) {
         const pairColonIdx = pair.indexOf(':');
-        if (pairColonIdx === -1) continue;
+        if (pairColonIdx === -1) throw new Error(`expected "key:value", got "${pair.trim()}"`);
 
         const prop = pair.slice(0, pairColonIdx).trim();
         const value = pair.slice(pairColonIdx + 1).trim();
@@ -421,11 +437,12 @@ function extractGroupDefs(q: Record<string, unknown>, onError?: ParseErrorHandle
           current.join = CombinatorSchema.parse(value);
         } else if (prop === 'op') {
           current.op = CombinatorSchema.parse(value);
+        } else {
+          throw new Error(`unknown key "${prop}" (expected "parent", "join" or "op")`);
         }
       }
     } catch (e) {
-      if (!onError) throw e;
-      onError(index, `Invalid group "${entry}": ${errorToMessage(e)}`);
+      fail(errorToMessage(e));
       continue;
     }
 
@@ -435,7 +452,11 @@ function extractGroupDefs(q: Record<string, unknown>, onError?: ParseErrorHandle
   return defs;
 }
 
-function validateGroupDefs(defs: GroupDefs): void {
+/**
+ * Check the group tree: root group constraints, parents that exist (the root, a defined
+ * group or a group used by a filter) and no cycles.
+ */
+function validateGroupDefs(defs: GroupDefs, knownGroupIds: ReadonlySet<string>): void {
   const root = defs[ROOT_GROUP_ID];
   if (root && (root.parent !== undefined || root.join !== undefined)) {
     throw new Error(
@@ -444,8 +465,11 @@ function validateGroupDefs(defs: GroupDefs): void {
   }
 
   for (const [id, def] of Object.entries(defs)) {
-    if (id === ROOT_GROUP_ID) continue;
-    if (def.parent !== undefined) IntegerStringSchema.parse(def.parent);
+    if (id === ROOT_GROUP_ID || def.parent === undefined) continue;
+    IntegerStringSchema.parse(def.parent);
+    if (!knownGroupIds.has(def.parent)) {
+      throw new Error(`Group "${id}" has an unknown parent group "${def.parent}".`);
+    }
   }
 
   const visiting = new Set<string>();
@@ -510,40 +534,43 @@ function coerceConditionValue(cond: Condition, fieldType: FieldType): Condition 
   }
 }
 
+/** One parsed `filter` entry, kept in query order (order matters for `$and` / `$or` folding). */
+interface RawFilter {
+  field: string;
+  /** Position of the entry in the `filter` query param, used for error paths. */
+  index: number;
+  condition: Condition;
+}
+
 function buildGroupConditionExprs(
-  rawFilters: Record<string, Condition[]>,
+  rawFilters: readonly RawFilter[],
   fieldType?: (field: string) => FieldType,
 ): Map<string, WhereNode> {
   const groupNodes = new Map<string, WhereFilter[]>();
 
-  for (const [field, conditions] of Object.entries(rawFilters)) {
-    for (const cond of conditions) {
-      const groupId = cond.group;
-      const list = groupNodes.get(groupId) ?? [];
-      const isFirst = list.length === 0;
+  for (const { field, condition: cond } of rawFilters) {
+    const groupId = cond.group;
+    const list = groupNodes.get(groupId) ?? [];
 
-      if (isFirst && cond.combinator !== undefined) {
-        throw new Error(
-          `Invalid combinator "${cond.combinator}" on first condition of group "${groupId}". ` +
-            `First condition in a group cannot define "$and" or "$or".`,
-        );
-      }
-
-      const condition = fieldType ? coerceConditionValue(cond, fieldType(field)) : cond;
-      list.push({ type: 'filter', field, condition });
-      groupNodes.set(groupId, list);
+    if (list.length === 0 && cond.combinator !== undefined) {
+      throw new Error(
+        `Invalid combinator "${cond.combinator}" on first condition of group "${groupId}". ` +
+          `First condition in a group cannot define "$and" or "$or".`,
+      );
     }
+
+    const condition = fieldType ? coerceConditionValue(cond, fieldType(field)) : cond;
+    list.push({ type: 'filter', field, condition });
+    groupNodes.set(groupId, list);
   }
 
   const exprs = new Map<string, WhereNode>();
   for (const [groupId, nodes] of groupNodes.entries()) {
-    if (nodes.length === 0) continue;
-    if (!nodes[0]) continue;
+    const [first, ...others] = nodes;
+    if (!first) continue;
 
-    let current: WhereNode = nodes[0];
-    for (let i = 1; i < nodes.length; i += 1) {
-      const next = nodes[i];
-      if (!next) break;
+    let current: WhereNode = first;
+    for (const next of others) {
       current = fold(next.condition.combinator, current, next);
     }
     exprs.set(groupId, current);
@@ -553,16 +580,19 @@ function buildGroupConditionExprs(
 }
 
 function buildWhereAstWithGroups(
-  rawFilters: Record<string, Condition[]>,
+  rawFilters: readonly RawFilter[],
   groupDefs: GroupDefs,
   fieldType?: (field: string) => FieldType,
 ): WhereNode {
   const groupExprs = buildGroupConditionExprs(rawFilters, fieldType);
 
-  const allGroupIds = new Set<string>();
-  for (const id of groupExprs.keys()) allGroupIds.add(id);
-  for (const id of Object.keys(groupDefs)) allGroupIds.add(id);
-  allGroupIds.add(ROOT_GROUP_ID);
+  const allGroupIds = new Set<string>([
+    ROOT_GROUP_ID,
+    ...groupExprs.keys(),
+    ...Object.keys(groupDefs),
+  ]);
+
+  validateGroupDefs(groupDefs, allGroupIds);
 
   const effectiveParent = (id: string): string => {
     if (id === ROOT_GROUP_ID) return ROOT_GROUP_ID;
@@ -585,12 +615,9 @@ function buildWhereAstWithGroups(
   };
 
   const visiting = new Set<string>();
-  const resolved = new Map<string, WhereNode>();
 
-  const resolveGroup = (id: string): WhereNode => {
-    const cached = resolved.get(id);
-    if (cached) return cached;
-
+  /** Resolve a group to its expression, or `undefined` when it holds no condition at all. */
+  const resolveGroup = (id: string): WhereNode | undefined => {
     if (visiting.has(id)) throw new Error(`Group cycle detected while resolving group "${id}".`);
     visiting.add(id);
 
@@ -599,66 +626,85 @@ function buildWhereAstWithGroups(
     const own = groupExprs.get(id);
     if (own) items.push({ expr: own });
 
-    const children = sortNumericIds(childrenByParent.get(id) ?? []);
-    const parentOp = groupDefs[id]?.op;
-
-    for (const childId of children) {
+    for (const childId of sortNumericIds(childrenByParent.get(id) ?? [])) {
       const childExpr = resolveGroup(childId);
-      const childJoin = groupDefs[childId]?.join;
-      items.push({ expr: childExpr, join: childJoin ?? parentOp });
+      // An empty group would fold in as an always-true `and([])`, e.g. `x OR (nothing)`.
+      if (!childExpr) throw new Error(`Group "${childId}" has no conditions.`);
+      items.push({ expr: childExpr, join: groupDefs[childId]?.join });
     }
 
-    if (items.length === 0 || !items[0]) {
-      const empty: WhereNode = { type: 'and', items: [] };
-      resolved.set(id, empty);
-      visiting.delete(id);
-      return empty;
-    }
+    visiting.delete(id);
 
-    if (items[0].join !== undefined) {
+    const [first, ...others] = items;
+    if (!first) return undefined;
+
+    if (first.join !== undefined) {
       throw new Error(
-        `Invalid group join "${items[0].join}" for the first item inside group "${id}". ` +
+        `Invalid group join "${first.join}" for the first item inside group "${id}". ` +
           `A group cannot start with "$and" or "$or" because there is nothing to join with.`,
       );
     }
 
-    let current = items[0].expr;
-    for (let i = 1; i < items.length; i += 1) {
-      const next = items[i];
-      if (!next) break;
-      current = fold(next.join, current, next.expr);
+    // `op` on the parent is the default join between its items; `join` on a child overrides it.
+    const parentOp = groupDefs[id]?.op;
+    let current = first.expr;
+    for (const next of others) {
+      current = fold(next.join ?? parentOp, current, next.expr);
     }
-
-    resolved.set(id, current);
-    visiting.delete(id);
     return current;
   };
 
-  validateGroupDefs(groupDefs);
-  return resolveGroup(ROOT_GROUP_ID);
+  return resolveGroup(ROOT_GROUP_ID) ?? and([]);
 }
 
 /* ---------------------------------- */
 /* DSL parsing */
 /* ---------------------------------- */
 
+/** Parse a decimal number string ("12", "-1.5"); `undefined` when it isn't one. */
+function parseNumber(raw: string): number | undefined {
+  const s = raw.trim();
+  if (!/^[+-]?\d+(\.\d+)?$/.test(s)) return undefined;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : undefined;
+}
+
 /** Parse a string as either a finite number or an ISO date string. */
 function parseNumOrDateStrict(raw: string, ctx: string): number | string {
   const s = raw.trim();
 
-  if (/^[+-]?\d+(\.\d+)?$/.test(s)) {
-    const n = Number(s);
-    if (!Number.isFinite(n)) throw new Error(`Invalid number for ${ctx}: "${raw}"`);
-    return n;
-  }
+  const n = parseNumber(s);
+  if (n !== undefined) return n;
 
   if (ISO_DATE_RE.test(s) || ISO_DATETIME_RE.test(s)) {
-    const t = Date.parse(s);
-    if (Number.isNaN(t)) throw new Error(`Invalid ISO date for ${ctx}: "${raw}"`);
+    if (!isISODateString(s)) throw new Error(`Invalid ISO date for ${ctx}: "${raw}"`);
     return s;
   }
 
   throw new Error(`Expected number or ISO date for ${ctx}, got "${raw}"`);
+}
+
+/**
+ * Parse an `$eq` value according to the field type, so that a string field keeps "007" as a
+ * string while a number field gets 7. Values that don't match the type are kept as strings
+ * and reported later by `validateConditionType`.
+ */
+function parseEqValue(raw: string, fieldType: FieldType): number | string {
+  switch (fieldType) {
+    case 'string':
+    case 'boolean':
+      return raw;
+    case 'date':
+      return raw.trim();
+    case 'number':
+      return parseNumber(raw) ?? raw;
+    case 'any':
+      try {
+        return parseNumOrDateStrict(raw, '$eq');
+      } catch {
+        return raw;
+      }
+  }
 }
 
 /** Ensure $btw bounds are both numbers or both dates. */
@@ -670,8 +716,11 @@ function assertSameKind(a: number | string, b: number | string, ctx: string): vo
   }
 }
 
-/** Parse a single filter DSL string into a Condition (e.g. "$eq:active", "$g:1:$or:$eq:value"). */
-function parseSingleCondition(raw: string): Condition {
+/**
+ * Parse a single filter DSL string into a Condition (e.g. "$eq:active", "$g:1:$or:$eq:value").
+ * `fieldType` drives how `$eq` values are cast (see `parseEqValue`).
+ */
+function parseSingleCondition(raw: string, fieldType: FieldType): Condition {
   const parts = raw.split(':');
 
   let group = ROOT_GROUP_ID;
@@ -694,21 +743,27 @@ function parseSingleCondition(raw: string): Condition {
     }
   }
 
-  const hasNot = cursor[0] === '$not';
-  if (hasNot && !cursor[1]) {
-    throw new Error(`Invalid "$not" usage in "${raw}" (missing operator after "$not")`);
+  const not = cursor[0] === '$not' ? true : undefined;
+  if (not) {
+    cursor = cursor.slice(1);
+    if (!cursor[0]) {
+      throw new Error(`Invalid "$not" usage in "${raw}" (missing operator after "$not")`);
+    }
   }
 
-  const head = hasNot ? cursor[1] : cursor[0];
-  const rest = hasNot ? cursor.slice(2).join(':') : cursor.slice(1).join(':');
-  const not = hasNot ? true : undefined;
+  const head = cursor[0] ?? '';
+  const rest = cursor.slice(1).join(':');
 
-  if (!head?.startsWith('$')) {
+  // Shorthand without operator: "field:value" / "field:$not:value" means "$eq:value".
+  if (!head.startsWith('$')) {
+    const value = cursor.join(':');
+    if (!value) throw new Error(`Missing value in "${raw}"`);
     return ConditionSchema.parse({
       group,
       combinator,
       op: '$eq',
-      value: cursor.join(':'),
+      not,
+      value: parseEqValue(value, fieldType),
     });
   }
 
@@ -717,18 +772,21 @@ function parseSingleCondition(raw: string): Condition {
   if (op === '$null') return ConditionSchema.parse({ group, combinator, op: '$null', not });
 
   if (op === '$eq') {
-    let value: number | string;
-    try {
-      value = parseNumOrDateStrict(rest, '$eq');
-    } catch {
-      value = rest;
-    }
-    return ConditionSchema.parse({ group, combinator, op: '$eq', not, value });
+    return ConditionSchema.parse({
+      group,
+      combinator,
+      op: '$eq',
+      not,
+      value: parseEqValue(rest, fieldType),
+    });
   }
 
   if (op === '$btw') {
-    const [aRaw, bRaw] = rest.split(',');
-    if (!aRaw || !bRaw) throw new Error(`Invalid $btw "${raw}" (expected "$btw:a,b")`);
+    const bounds = rest.split(',');
+    const [aRaw, bRaw] = bounds;
+    if (bounds.length !== 2 || !aRaw || !bRaw) {
+      throw new Error(`Invalid $btw "${raw}" (expected exactly two bounds "$btw:a,b")`);
+    }
     const a = parseNumOrDateStrict(aRaw, '$btw');
     const b = parseNumOrDateStrict(bRaw, '$btw');
     assertSameKind(a, b, '$btw');
@@ -740,6 +798,7 @@ function parseSingleCondition(raw: string): Condition {
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
+    if (arr.length === 0) throw new Error(`"${op}" requires at least one value in "${raw}"`);
     return ConditionSchema.parse({ group, combinator, op, not, value: arr });
   }
 
@@ -758,37 +817,31 @@ function parseSingleCondition(raw: string): Condition {
 
 function extractAndNormalizeRawFilters(
   q: Record<string, unknown>,
-  onError?: ParseErrorHandler,
-): Record<string, Condition[]> {
-  const result: Record<string, Condition[]> = {};
+  fieldTypeOf: (field: string) => FieldType,
+  onError: ParseErrorHandler,
+): RawFilter[] {
+  const result: RawFilter[] = [];
 
-  const raw: unknown = q.filter;
-  if (!Array.isArray(raw)) return result;
-
-  for (const [index, entry] of raw.entries()) {
-    if (typeof entry !== 'string') continue;
-    // Format: "field:$op:value" — first colon separates field from DSL
-    const colonIdx = entry.indexOf(':');
-    if (colonIdx === -1) continue;
-
-    const field = entry.slice(0, colonIdx).trim();
-    if (!field) continue;
-
-    const dsl = entry.slice(colonIdx + 1);
-    if (!dsl) continue;
-
-    let condition: Condition;
-    try {
-      condition = parseSingleCondition(dsl);
-    } catch (e) {
-      if (!onError) throw e;
-      onError(index, `Invalid filter "${entry}": ${errorToMessage(e)}`);
+  for (const [index, entry] of toEntryList(q.filter).entries()) {
+    if (typeof entry !== 'string') {
+      onError(index, 'filter entries must be strings');
       continue;
     }
 
-    const list = result[field] ?? [];
-    list.push(condition);
-    result[field] = list;
+    // Format: "field:$op:value" — first colon separates field from DSL
+    const colonIdx = entry.indexOf(':');
+    const field = colonIdx === -1 ? '' : entry.slice(0, colonIdx).trim();
+    const dsl = colonIdx === -1 ? '' : entry.slice(colonIdx + 1);
+    if (!field || !dsl) {
+      onError(index, `Invalid filter "${entry}": expected "field:$op:value"`);
+      continue;
+    }
+
+    try {
+      result.push({ field, index, condition: parseSingleCondition(dsl, fieldTypeOf(field)) });
+    } catch (e) {
+      onError(index, `Invalid filter "${entry}": ${errorToMessage(e)}`);
+    }
   }
 
   return result;
@@ -850,15 +903,16 @@ interface FilterableRuntimeFieldConfig {
   ops: readonly Operator[];
 }
 
+/** A `Map`, not a plain object: field names come from the query (e.g. `__proto__`). */
 function toFilterableRuntime(
   filterable: Partial<Record<string, { type: FieldType; ops: readonly Operator[] }>> | undefined,
-): Record<string, FilterableRuntimeFieldConfig> {
-  const out: Record<string, FilterableRuntimeFieldConfig> = {};
+): Map<string, FilterableRuntimeFieldConfig> {
+  const out = new Map<string, FilterableRuntimeFieldConfig>();
   if (!filterable) return out;
 
   for (const [k, v] of Object.entries(filterable)) {
     if (!v) continue;
-    out[k] = { type: v.type, ops: [...v.ops] };
+    out.set(k, { type: v.type, ops: [...v.ops] });
   }
 
   return out;
@@ -873,10 +927,23 @@ function computeLimit(limit: number | undefined, defaultLimit: number): number {
 /* Runtime value/type validation */
 /* ---------------------------------- */
 
+/** ISO date (or datetime) string that is a real calendar date (`2024-02-30` is rejected). */
 function isISODateString(v: unknown): boolean {
   if (typeof v !== 'string') return false;
   if (!(ISO_DATE_RE.test(v) || ISO_DATETIME_RE.test(v))) return false;
-  return !Number.isNaN(Date.parse(v));
+  if (Number.isNaN(Date.parse(v))) return false;
+
+  // Date.parse rolls impossible days over (2024-02-30 -> 2024-03-01): check the parts.
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(v);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  return (
+    date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
+  );
 }
 
 function isFiniteNumber(v: unknown): boolean {
@@ -922,6 +989,10 @@ function validateConditionType(expected: FieldType, cond: Condition, field: stri
 
     case '$in':
     case '$contains':
+      if (expected === 'number' && !cond.value.every((v) => parseNumber(v) !== undefined))
+        return `Field "${field}" expects numbers for "${cond.op}"`;
+      if (expected === 'date' && !cond.value.every((v) => isISODateString(v)))
+        return `Field "${field}" expects ISO dates for "${cond.op}"`;
       return null;
 
     case '$gt':
@@ -1229,22 +1300,6 @@ function unwrapSchema(schema: z.ZodType): z.ZodType {
   return schema;
 }
 
-/**
- * Robust constructor name getter that works with Zod objects (constructor is on the prototype).
- * No `as`, no unsafe casts.
- */
-function getConstructorName(v: unknown): string | undefined {
-  if (typeof v !== 'object' || v === null) return undefined;
-
-  const proto: unknown = Object.getPrototypeOf(v);
-  if (typeof proto !== 'object' || proto === null) return undefined;
-
-  const ctorUnknown: unknown = Reflect.get(proto, 'constructor');
-  if (!(ctorUnknown instanceof Function)) return undefined;
-
-  return ctorUnknown.name;
-}
-
 /* ---------------------------------- */
 /* Cursor: schema inference + coercion */
 /* ---------------------------------- */
@@ -1259,16 +1314,32 @@ function cursorSchemaFromProperty<TSchema extends DataSchema>(
   dataSchema: TSchema,
   cursorProperty: AllowedPath<TSchema>,
 ): z.ZodType<number | string | Date> {
-  const raw = getZodAtPath(dataSchema, `${cursorProperty}`);
-  const s = unwrapSchema(raw);
-  const ctorName = getConstructorName(s);
+  switch (getCursorKind(dataSchema, cursorProperty)) {
+    case 'number':
+      return z.number();
+    case 'string':
+      return z.string();
+    case 'date':
+      return z.union([z.string().refine(isISODateString), z.date()]);
+    case undefined:
+      // Unsupported cursor field type
+      return z.never();
+  }
+}
 
-  if (ctorName === 'ZodNumber') return z.number();
-  if (ctorName === 'ZodString') return z.string();
-  if (ctorName === 'ZodDate') return z.union([z.string().refine(isISODateString), z.date()]);
+type CursorKind = 'number' | 'string' | 'date';
 
-  // Unsupported cursor field type
-  return z.never();
+/**
+ * Kind of the cursor field, read from the Zod definition type rather than the class name,
+ * so that Zod 4 formats (`z.int()`, `z.uuid()`, `z.email()`...) are recognized.
+ */
+function getCursorKind<TSchema extends DataSchema>(
+  dataSchema: TSchema,
+  cursorProperty: AllowedPath<TSchema>,
+): CursorKind | undefined {
+  const type = getZodDefType(unwrapSchema(getZodAtPath(dataSchema, `${cursorProperty}`)));
+  if (type === 'number' || type === 'string' || type === 'date') return type;
+  return undefined;
 }
 
 /**
@@ -1282,28 +1353,24 @@ function coerceCursorFromProperty<TSchema extends DataSchema>(
   cursorProperty: AllowedPath<TSchema>,
   rawCursor: string,
 ): number | string {
-  const schemaAtPath = unwrapSchema(getZodAtPath(dataSchema, `${cursorProperty}`));
-  const ctorName = getConstructorName(schemaAtPath);
-
-  if (ctorName === 'ZodNumber') {
-    const s = rawCursor.trim();
-    if (!/^[+-]?\d+$/.test(s)) throw new Error(`cursor must be an integer string`);
-    const n = Number(s);
-    if (!Number.isFinite(n)) throw new Error(`cursor must be a finite number`);
-    return n;
+  switch (getCursorKind(dataSchema, cursorProperty)) {
+    case 'number': {
+      const s = rawCursor.trim();
+      if (!/^[+-]?\d+$/.test(s)) throw new Error(`cursor must be an integer string`);
+      const n = Number(s);
+      if (!Number.isFinite(n)) throw new Error(`cursor must be a finite number`);
+      return n;
+    }
+    case 'string':
+      return rawCursor;
+    case 'date': {
+      const s = rawCursor.trim();
+      if (!isISODateString(s)) throw new Error(`cursor must be an ISO date string`);
+      return s;
+    }
+    case undefined:
+      throw new Error(`cursorProperty "${cursorProperty}" must be a string|number|date`);
   }
-
-  if (ctorName === 'ZodString') {
-    return rawCursor;
-  }
-
-  if (ctorName === 'ZodDate') {
-    const s = rawCursor.trim();
-    if (!isISODateString(s)) throw new Error(`cursor must be an ISO date string`);
-    return s;
-  }
-
-  throw new Error(`cursorProperty "${cursorProperty}" must be a string|number|date`);
 }
 
 /* ---------------------------------- */
@@ -1563,11 +1630,11 @@ export function paginate<
   for (const f of config.sortable ?? []) allowedSortable.add(`${f}`);
 
   const filterable = toFilterableRuntime(config.filterable);
-  const filterableOps = new Map(Object.entries(filterable).map(([k, v]) => [k, new Set(v.ops)]));
+  const fieldTypeOf = (field: string): FieldType => filterable.get(field)?.type ?? 'any';
 
   const baseSchema = z.object({
     limit: NumericStringSchema.optional(),
-    page: NumericStringSchema.optional(),
+    page: NumericStringSchema.pipe(z.number().min(1, 'page must be >= 1')).optional(),
 
     /**
      * Query input is always a string if present.
@@ -1578,7 +1645,9 @@ export function paginate<
     sortBy: StringOrStringArraySchema.optional(),
     select: SelectSchema.optional(),
 
-    rawFilters: z.record(z.string(), z.array(ConditionSchema)),
+    rawFilters: z.array(
+      z.object({ field: z.string(), index: z.number(), condition: ConditionSchema }),
+    ),
     groupDefs: z.record(
       z.string(),
       z.object({
@@ -1652,10 +1721,12 @@ export function paginate<
   }
 
   // Add filter and group params only when filterable is configured
+  const [firstFilterable] = filterable.entries();
   if (config.filterable) {
-    const filterFields = Object.entries(filterable)
-      .map(([field, def]) => `  - ${field} (${def.type}): ${def.ops.join(', ')}`)
-      .join('\n');
+    const filterFields = Array.from(
+      filterable,
+      ([field, def]) => `  - ${field} (${def.type}): ${def.ops.join(', ')}`,
+    ).join('\n');
 
     rootShape.filter = z
       .preprocess((value) => {
@@ -1665,7 +1736,7 @@ export function paginate<
       .optional()
       .meta({
         description: `Filter conditions. Format: "field:$op:value". Repeat for multiple conditions.\nAvailable fields:\n${filterFields}`,
-        example: `${Object.keys(filterable)[0]}:${Object.values(filterable)[0]?.ops[0]}:value`,
+        example: `${firstFilterable?.[0]}:${firstFilterable?.[1].ops[0]}:value`,
         param: {
           style: 'form',
           explode: true,
@@ -1697,7 +1768,7 @@ export function paginate<
         q,
         ctx,
       ): Record<string, unknown> & {
-        rawFilters: Record<string, Condition[]>;
+        rawFilters: RawFilter[];
         groupDefs: GroupDefs;
       } => {
         // Errors thrown inside a transform are not converted to Zod issues,
@@ -1709,7 +1780,7 @@ export function paginate<
             errors.push({ path: [key, index], message });
           };
 
-        const rawFilters = extractAndNormalizeRawFilters(q, reportAt('filter'));
+        const rawFilters = extractAndNormalizeRawFilters(q, fieldTypeOf, reportAt('filter'));
         const groupDefs = extractGroupDefs(q, reportAt('group'));
         if (errors.length > 0) {
           for (const { path, message } of errors) {
@@ -1886,51 +1957,44 @@ export function paginate<
           }
 
           // filter allowlist + operator/type validation
-          for (const [field, conditions] of Object.entries(val.rawFilters)) {
-            const cfg = filterable[field];
+          for (const { field, index, condition: cond } of val.rawFilters) {
+            const cfg = filterable.get(field);
 
             if (!cfg) {
               ctx.addIssue({
                 code: 'custom',
-                path: ['rawFilters', field],
+                path: ['filter', index],
                 message: `filter field "${field}" is not allowed`,
               });
               continue;
             }
 
-            const allowedOps = filterableOps.get(field) ?? new Set<Operator>();
+            if (!cfg.ops.includes(cond.op)) {
+              ctx.addIssue({
+                code: 'custom',
+                path: ['filter', index],
+                message: `operator "${cond.op}" is not allowed for "${field}"`,
+              });
+            }
 
-            let index = 0;
-            for (const cond of conditions) {
-              if (!allowedOps.has(cond.op)) {
-                ctx.addIssue({
-                  code: 'custom',
-                  path: ['rawFilters', field, index, 'op'],
-                  message: `operator "${cond.op}" is not allowed for "${field}"`,
-                });
-              }
-
-              const typeError = validateConditionType(cfg.type, cond, field);
-              if (typeError) {
-                ctx.addIssue({
-                  code: 'custom',
-                  path: ['rawFilters', field, index],
-                  message: typeError,
-                });
-              }
-
-              index += 1;
+            const typeError = validateConditionType(cfg.type, cond, field);
+            if (typeError) {
+              ctx.addIssue({
+                code: 'custom',
+                path: ['filter', index],
+                message: typeError,
+              });
             }
           }
 
           // group consistency
-          const hasAnyFilter = Object.keys(val.rawFilters).length > 0;
+          const hasAnyFilter = val.rawFilters.length > 0;
           const hasAnyGroupDef = Object.keys(val.groupDefs).length > 0;
 
           if (hasAnyGroupDef && !hasAnyFilter) {
             ctx.addIssue({
               code: 'custom',
-              path: ['groupDefs'],
+              path: ['group'],
               message: `group is not allowed without any filter`,
             });
           } else if (hasAnyFilter) {
@@ -1940,7 +2004,7 @@ export function paginate<
               const message = e instanceof Error ? e.message : 'Invalid group configuration';
               ctx.addIssue({
                 code: 'custom',
-                path: ['groupDefs'],
+                path: ['group'],
                 message,
               });
             }
@@ -1954,16 +2018,10 @@ export function paginate<
             (field): field is AllowedPath<TSchema> => typeof field === 'string',
           );
 
-          const hasAnyFilter = Object.keys(val.rawFilters).length > 0;
+          const hasAnyFilter = val.rawFilters.length > 0;
 
           const maybeFilters = hasAnyFilter
-            ? {
-                filters: buildWhereAstWithGroups(
-                  val.rawFilters,
-                  val.groupDefs,
-                  (f) => filterable[f]?.type ?? 'any',
-                ),
-              }
+            ? { filters: buildWhereAstWithGroups(val.rawFilters, val.groupDefs, fieldTypeOf) }
             : {};
 
           if (config.paginationType === 'LIMIT_OFFSET') {
@@ -2107,19 +2165,30 @@ export function paginate<
     // Extra fields are validated (and transformed) once by the outer object below;
     // re-parsing them would run non-idempotent transforms twice.
     const extraKeys = Object.keys(extraShape);
+    const extraKeySet = new Set(extraKeys);
     const forwardIssues = (issues: z.core.$ZodIssue[], ctx: z.RefinementCtx): void => {
       for (const issue of issues) {
         ctx.addIssue({ code: 'custom', message: issue.message, path: issue.path });
       }
     };
+    // Zod skips refinements once the object has issues: still validate pagination when only
+    // extra fields failed, so both sides are reported in a single ZodError.
+    const onlyExtraFieldIssues = (payload: z.core.ParsePayload): boolean =>
+      payload.issues.every((issue) => {
+        const key = issue.path?.[0];
+        return typeof key === 'string' && extraKeySet.has(key);
+      });
 
     return z
       .object({ ...rootShape, ...extraShape })
       .catchall(z.unknown())
-      .superRefine((raw, ctx) => {
-        const pagResult = baseQueryParamsSchema.safeParse(raw);
-        if (!pagResult.success) forwardIssues(pagResult.error.issues, ctx);
-      })
+      .superRefine(
+        (raw, ctx) => {
+          const pagResult = baseQueryParamsSchema.safeParse(raw);
+          if (!pagResult.success) forwardIssues(pagResult.error.issues, ctx);
+        },
+        { when: onlyExtraFieldIssues },
+      )
       .transform((raw, ctx) => {
         const pagResult = baseQueryParamsSchema.safeParse(raw);
         if (!pagResult.success) {

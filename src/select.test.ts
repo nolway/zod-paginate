@@ -2294,3 +2294,19 @@ describe('responseSchema deep partial and nullable projection', () => {
     });
   });
 });
+
+describe('select queryParamsSchema with an extra shape', () => {
+  it('reports errors from both the extra fields and select', () => {
+    const s = select({
+      dataSchema: z.object({ id: z.number(), name: z.string(), secret: z.string() }),
+      selectable: ['id', 'name'],
+      defaultSelect: ['id'],
+    });
+    const result = s
+      .queryParamsSchema({ locale: z.enum(['en', 'fr']) })
+      .safeParse({ select: 'secret', locale: 'de' });
+    const paths = result.error?.issues.map((issue) => issue.path[0]) ?? [];
+    expect(paths).toContain('locale');
+    expect(paths).toContain('select');
+  });
+});
