@@ -161,7 +161,7 @@ Returns:
 |---|---|
 | `queryParamsSchema(extraShape?)` | Zod schema to parse `{ select: "id,name" }` into `{ select: ["id", "name"] }`. |
 | `validatorSchema(parsed?)` | Validates outgoing data projected to the actual requested `select`. Shape: `{ data: ProjectedItem[] }` (or `{ data: ProjectedItem }` when `responseType: 'one'`). |
-| `responseSchema` | Generic `ZodObject` covering all possible responses based on your config. `z.infer<typeof responseSchema>` narrows data keys to `selectable` paths. |
+| `responseSchema` | Generic `ZodObject` covering all possible responses based on your config. `z.infer` types `data` items as `Record<string, unknown>`: use `SelectResponse` for typed data (see [Typing your responses](#typing-your-responses-no-partial-needed)). |
 | `config` | Untyped snapshot of the config (`SelectRuntimeConfig`), defaults filled in. See [Testing routes](#testing-routes). |
 
 ### `SelectConfig`
@@ -266,7 +266,7 @@ Returns:
 |---|---|
 | `queryParamsSchema(extraShape?)` | Zod schema to parse query objects (strings / string arrays). |
 | `validatorSchema(parsed?)` | Validates outgoing data projected to the actual requested `select`. |
-| `responseSchema` | Generic `ZodObject` covering all possible responses based on your config. `z.infer<typeof responseSchema>` narrows both data keys and pagination metadata. |
+| `responseSchema` | Generic `ZodObject` covering all possible responses based on your config. `z.infer` narrows the pagination metadata to the pagination type; `data` items are `Record<string, unknown>`: use `LimitOffsetPaginationResponse` / `CursorPaginationResponse` for typed data (see [Typing your responses](#typing-your-responses-no-partial-needed)). |
 | `config` | Untyped snapshot of the config (`PaginateRuntimeConfig`), defaults filled in. See [Testing routes](#testing-routes). |
 
 ### `PaginateConfig`
@@ -287,7 +287,7 @@ Returns:
 
 ### `PaginateResult<TSchema, TSelectable?, TType?>`
 
-Use `PaginateResult<TSchema, TSelectable, TType>` instead of `ReturnType<typeof paginate>` when you need an explicit return type — it preserves the generics so that `z.infer<typeof responseSchema>` correctly narrows both data keys and pagination metadata.
+Use `PaginateResult<TSchema, TSelectable, TType>` instead of `ReturnType<typeof paginate>` when you need an explicit return type — it preserves the generics so that `z.infer<typeof responseSchema>` correctly narrows the pagination metadata.
 
 **`TType`** (`'LIMIT_OFFSET' | 'CURSOR'`): When specified, narrows the response types so you get `totalItems`/`totalPages` (LIMIT_OFFSET) or `cursor` (CURSOR) without manual narrowing.
 
@@ -375,10 +375,16 @@ responseSchema.parse({
   pagination: { itemsPerPage: 20, totalItems: 1, currentPage: 1, totalPages: 1 },
 });
 
-// Type-safe: z.infer narrows data keys to selectable paths
 type Response = z.infer<typeof responseSchema>;
-// Response["data"][0] → { id?: number; status?: string; createdAt?: Date; meta?: { score: number } }
-// Response["pagination"].totalItems → number  ✓ (no manual narrowing)
+// Response["pagination"].totalItems → number  ✓ (narrowed to the pagination type)
+// Response["data"][0] → Record<string, unknown>  (data items are not typed by z.infer)
+
+// For typed data items, use the response types instead:
+type Typed = LimitOffsetPaginationResponse<
+  typeof ModelSchema,
+  "id" | "status" | "createdAt" | "meta.score"
+>;
+// Typed["data"][0] → { id?: number; status?: string; createdAt?: Date; meta?: { score?: number } }
 ```
 
 ### `validatorSchema(parsed?)` — outgoing data validator
@@ -394,6 +400,40 @@ contextSchema.parse({
   pagination: { itemsPerPage: 10, totalItems: 1, currentPage: 1, totalPages: 1 },
 });
 ```
+
+### Typing your responses (no `.partial()` needed)
+
+`responseSchema` deep-partials the projected data: every property, including those of nested objects and array items, is optional. The response types (`LimitOffsetPaginationResponse`, `CursorPaginationResponse`, `SelectResponse`) mirror it through `TypedProjectedData`, so **keep your data schema strict**: don't add `.partial()` to it just to type a serializer.
+
+```ts
+const Video = z.object({
+  videoId: z.number(),
+  editorials: z.array(
+    z.object({ locale: z.string(), title: z.string().nullable(), synopsis: z.string().nullable() }),
+  ),
+});
+
+// Item of every selectable path: all keys optional, recursively.
+type Item = LimitOffsetPaginationResponse<typeof Video>["data"][number];
+const item: Item = { videoId: 1, editorials: [{ locale: "fr" }] }; // ✓
+
+// Pass the selectable paths to narrow nested keys too.
+type Narrow = LimitOffsetPaginationResponse<
+  typeof Video,
+  "videoId" | "editorials.locale" | "editorials.title"
+>["data"][number];
+// → { videoId?: number; editorials?: { locale?: string; title?: string | null }[] }
+```
+
+Rules (same as the runtime):
+
+- nullable fields keep `null` (`title?: string | null`); `undefined` only comes from the `?`;
+- unions and discriminated unions are typed per variant;
+- arrays (and arrays of arrays) are traversed; `Date`, `Map`, `Set`, primitive arrays (`string[]`), tuples and records (`z.record`) are left as-is.
+
+> `validatorSchema(parsed)` is stricter: it requires every field of the actual `select` (only fields optional in your schema may be missing). The response types describe `responseSchema`.
+
+The underlying `DeepPartial<T>` helper is exported too.
 
 ### Expected response shape
 
@@ -916,7 +956,8 @@ export function select<
 | `SelectResponse<TSchema, TSelect, TResponseType?>` | Response type: `{ data: … }` — array when `'many'`, single object when `'one'` |
 | `SelectOneResponse<TSchema, TSelect?>` | Shorthand for `SelectResponse<…, 'one'>` |
 | `SelectManyResponse<TSchema, TSelect?>` | Shorthand for `SelectResponse<…, 'many'>` |
-| `TypedProjectedData<TSchema, TSelect>` | Projected data item with real value types (used in response types) |
+| `TypedProjectedData<TSchema, TSelect>` | Projected data item with real value types, deep partial and restricted to the `TSelect` paths (used in response types). See [Typing your responses](#typing-your-responses-no-partial-needed). |
+| `DeepPartial<T>` | Recursive partial mirroring the runtime response schema (objects, arrays, unions; atoms, tuples and records untouched) |
 | `ProjectedData<TSchema, TSelect>` | Projected data item with `unknown` values (key autocompletion only) |
 | `PaginateResult<TSchema, TSelectable?, TType?>` | Return type of `paginate()` |
 

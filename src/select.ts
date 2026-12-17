@@ -1019,19 +1019,93 @@ export type ProjectedData<
 > = Partial<Record<TopLevelKey<TSelect> & keyof InferData<TSchema>, unknown>>;
 
 /**
- * Typed projected data item: like `ProjectedData` but resolves value types
- * via `PathValue`. For top-level paths the value type is exact; for nested
- * dot-paths (e.g. `'meta.score'`) the top-level key is typed as the full
- * nested object (not the leaf), so partial nested projections may be wider
- * than the runtime shape. Use this when you need value-level type safety
- * and accept that trade-off.
+ * Values the runtime deep partial never descends into: they are kept as-is.
+ * (`Primitive` already covers `Date`, `null` and `undefined`.)
+ */
+type DeepPartialAtom =
+  | Primitive
+  | RegExp
+  | ReadonlyMap<unknown, unknown>
+  | ReadonlySet<unknown>
+  | WeakMap<object, unknown>
+  | WeakSet<object>
+  | Promise<unknown>
+  | ((...args: never[]) => unknown)
+  | ArrayBufferLike
+  | ArrayBufferView;
+
+/**
+ * Type-level mirror of the runtime deep partial applied to response schemas:
+ * every object property becomes optional, recursively.
+ *
+ * - Distributes over unions, so `null` / `undefined` and union variants are preserved
+ *   (a `string | null` field stays `string | null`, `undefined` only comes from `?`).
+ * - Goes through arrays (and arrays of arrays): `E[]` → `DeepPartial<E>[]`.
+ * - Leaves atoms untouched: primitives, `Date`, `Map`, `Set`, functions, binary data...
+ * - Leaves tuples, readonly arrays and index-signature objects (`z.record`) untouched,
+ *   like the runtime, which only rebuilds objects, unions, arrays, optional and nullable.
+ */
+export type DeepPartial<T> = T extends DeepPartialAtom
+  ? T
+  : T extends unknown[]
+    ? number extends T['length']
+      ? DeepPartial<T[number]>[]
+      : T
+    : T extends readonly unknown[]
+      ? T
+      : string extends keyof T
+        ? T
+        : { [K in keyof T]?: DeepPartial<T[K]> };
+
+/** Sub-paths of `P` below the segment `K`: `SubPath<'a.b' | 'a.c' | 'd', 'a'>` → `'b' | 'c'`. */
+type SubPath<P extends string, K extends string> = P extends `${K}.${infer Rest}` ? Rest : never;
+
+/** Projects the keys of one object reachable from the dot-paths `P`. */
+type ProjectKeys<T, P extends string> = {
+  [K in keyof T & TopLevelKey<P>]?: K extends P
+    ? DeepPartial<T[K]>
+    : ProjectDeepPartial<T[K], SubPath<P, K>>;
+};
+
+/**
+ * Deep partial of `T` restricted to the dot-paths `P` (relative to `T`).
+ * A key selected as a whole is deep-partialed, a key reached only through
+ * nested paths keeps only those nested keys. Same traversal rules as `DeepPartial`.
+ */
+type ProjectDeepPartial<T, P extends string> = T extends DeepPartialAtom
+  ? T
+  : T extends unknown[]
+    ? number extends T['length']
+      ? ProjectDeepPartial<T[number], P>[]
+      : T
+    : T extends readonly unknown[]
+      ? T
+      : string extends keyof T
+        ? T
+        : ProjectKeys<T, P>;
+
+/**
+ * Typed projected data item, as returned in responses. Mirrors the runtime response
+ * schema (`projectDataSchemaPreservingUnion(..., { partial: true })`):
+ *
+ * - only the keys reachable from `TSelect` are present, nested ones included
+ *   (`'editorials.locale' | 'editorials.title'` → `editorials?: { locale?; title? }[]`);
+ * - every property is optional, recursively (see `DeepPartial`), so the data schema
+ *   does not need `.partial()`;
+ * - unions / discriminated unions are projected per variant (variant-only keys are kept).
+ *
+ * Note: `validatorSchema(parsed)` is stricter at runtime: it requires every field of
+ * the actual `select` (only fields optional in the schema may be absent).
  */
 export type TypedProjectedData<
   TSchema extends DataSchema,
   TSelect extends AllowedPath<TSchema> = AllowedPath<TSchema>,
-> = {
-  [K in TopLevelKey<TSelect> & keyof InferData<TSchema>]?: InferData<TSchema>[K];
-};
+> =
+  InferData<TSchema> extends infer T
+    ? T extends unknown
+      ? ProjectKeys<T, TSelect>
+      : never
+    : never;
 
 export interface SelectQueryPayload<
   TSchema extends DataSchema,
