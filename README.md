@@ -162,6 +162,7 @@ Returns:
 | `queryParamsSchema(extraShape?)` | Zod schema to parse `{ select: "id,name" }` into `{ select: ["id", "name"] }`. |
 | `validatorSchema(parsed?)` | Validates outgoing data projected to the actual requested `select`. Shape: `{ data: ProjectedItem[] }` (or `{ data: ProjectedItem }` when `responseType: 'one'`). |
 | `responseSchema` | Generic `ZodObject` covering all possible responses based on your config. `z.infer<typeof responseSchema>` narrows data keys to `selectable` paths. |
+| `config` | Untyped snapshot of the config (`SelectRuntimeConfig`), defaults filled in. See [Testing routes](#testing-routes). |
 
 ### `SelectConfig`
 
@@ -266,6 +267,7 @@ Returns:
 | `queryParamsSchema(extraShape?)` | Zod schema to parse query objects (strings / string arrays). |
 | `validatorSchema(parsed?)` | Validates outgoing data projected to the actual requested `select`. |
 | `responseSchema` | Generic `ZodObject` covering all possible responses based on your config. `z.infer<typeof responseSchema>` narrows both data keys and pagination metadata. |
+| `config` | Untyped snapshot of the config (`PaginateRuntimeConfig`), defaults filled in. See [Testing routes](#testing-routes). |
 
 ### `PaginateConfig`
 
@@ -917,6 +919,60 @@ export function select<
 | `TypedProjectedData<TSchema, TSelect>` | Projected data item with real value types (used in response types) |
 | `ProjectedData<TSchema, TSelect>` | Projected data item with `unknown` values (key autocompletion only) |
 | `PaginateResult<TSchema, TSelectable?, TType?>` | Return type of `paginate()` |
+
+## Testing routes
+
+`zod-paginate/testing` generates a test suite from a paginator (or a selector) and its DTO. It works with any test framework: pass its `describe` / `it`.
+
+```ts
+import { describe, it } from "vitest";
+import { configureTesting, describePaginate, describeSelect } from "zod-paginate/testing";
+
+configureTesting({ runner: { describe, it } }); // once, e.g. in a setup file
+
+describePaginate("GET /users", usersPaginator, {
+  // Optional: call the real route (e.g. Fastify `app.inject`).
+  request: async (query) => {
+    const res = await app.inject({ method: "GET", url: "/users", query });
+    return { status: res.statusCode, body: res.json() };
+  },
+});
+
+describeSelect("GET /users/:id", userSelector);
+```
+
+Generated tests:
+
+| Section | What is checked |
+|---|---|
+| `config vs DTO` | Every configured path exists in the DTO; `filterable` types match the DTO field types (in every union member); operators are usable for their type; decorative fields are never sorted or filtered; union discriminators are selectable. |
+| `query: pagination` | Defaults, `maxLimit`, `page` / `cursor` per mode, cursor coercion from the DTO type. |
+| `query: select` | `*`, each selectable field alone (with the discriminators it needs), every non-selectable DTO leaf refused. |
+| `query: discriminator` | Every field of each union variant at once, and a selection missing each required discriminator. |
+| `query: sortBy` | Each sortable field `ASC` / `DESC`, multi-sort, every non-sortable DTO leaf refused. |
+| `query: filter` | Each allowed operator (plain, `$not`, `field:value` shorthand) with the parsed AST, every enum / literal value, invalid values per type, refused operators, non-filterable fields, all fields combined, an OR group. |
+| `response` | Sample items generated from the DTO match it and cover every union variant (nested, in arrays, optional); `responseSchema` and `validatorSchema` accept the responses. |
+| `route` | With `request`: accepted queries answer a valid body without unselected fields, rejected ones a 4xx. |
+
+Sample items honor common constraints (formats, lengths, bounds, `multipleOf`, `startsWith`...). For the rest (`refine`, `regex`), a failing test names the paths to fill in.
+
+Options (both functions):
+
+| Option | Description |
+|---|---|
+| `runner` | `{ describe, it }` of your test framework (defaults to `configureTesting`, then to framework globals). |
+| `request` | Calls the real route with a query, returns `{ status, body }`. |
+| `baseQuery` | Merged into every query, for params the route requires. |
+| `parse` | Parser the route really uses, e.g. `(q) => queryParamsSchema({ locale }).safeParse(q)`. |
+| `samples` | `{ items?, overrides?: { [path]: value }, custom?: (schema, context) => { value } \| undefined }`. |
+| `filterValues` | (`describePaginate`) Raw filter values per field: `{ slug: { scalar: "my-slug" } }`. |
+| `requireAllLeaves` | `["selectable" \| "sortable" \| "filterable"]`: fail when a DTO leaf is not exposed. |
+| `cases` | `(cases, config) => cases`: remove, edit or add cases (`makeCase(group, query, valid, { expected, assert })`). |
+| `configRules` | `(rules) => rules`: remove or add config rules (`{ id, title, check: (config) => string[] }`). |
+| `isRejectedStatus` | Status expected for rejected queries (default: 4xx). |
+| `skip` | Sections not to register: `"config"`, `"query"`, `"response"`, `"route"`. |
+
+The building blocks (`buildPaginateCases`, `buildSelectCases`, `sampleItemsFromDto`, `checkConfig`, `listDtoLeafPaths`...) are exported too.
 
 ## Adapters
 

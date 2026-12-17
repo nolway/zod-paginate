@@ -25,6 +25,7 @@ import {
   pickFromAllowlist,
   projectDataSchemaPreservingUnion,
   resolveToZodObject,
+  type SelectableRuntimeConfig,
   SelectSchema,
   type TypedProjectedData,
   type UntypedSelectableConfig,
@@ -177,6 +178,9 @@ const BetweenValueSchema = buildBetweenValueSchema();
 const EqValueSchema = z.union([z.number(), z.string(), z.boolean()]);
 
 type FieldType = 'string' | 'number' | 'date' | 'boolean' | 'any';
+
+/** Value type of a `filterable` field: drives allowed operators and value parsing. */
+export type FilterFieldType = FieldType;
 
 type FieldTypeFromValue<V> = V extends Date
   ? 'date'
@@ -1214,10 +1218,29 @@ export type PaginationResponseSchemaShape<TType extends PaginationType> =
  *   return paginate({ dataSchema: MySchema, … });
  * }
  */
+/**
+ * Untyped snapshot of the config given to `paginate()`, with defaults filled in.
+ * Lets tooling (test generators, docs...) inspect what a paginator accepts.
+ */
+export interface PaginateRuntimeConfig<
+  TSchema extends DataSchema = DataSchema,
+> extends SelectableRuntimeConfig<TSchema> {
+  paginationType: PaginationType;
+  /** Set in CURSOR mode only. */
+  cursorProperty?: string;
+  sortable: readonly string[];
+  filterable: Readonly<Record<string, { type: FilterFieldType; ops: readonly Operator[] }>>;
+  defaultSortBy: readonly SortItem[];
+  defaultLimit: number;
+  maxLimit: number;
+}
+
 export interface PaginateResult<
   TSchema extends DataSchema,
   TType extends PaginationType = PaginationType,
 > {
+  /** Runtime snapshot of the config this paginator was built from. */
+  config: PaginateRuntimeConfig<TSchema>;
   queryParamsSchema: {
     (): z.ZodType<PaginationQueryParams<TSchema, TType>>;
     <TExtraShape extends z.ZodRawShape>(
@@ -2202,5 +2225,24 @@ export function paginate<
       });
   }
 
-  return { queryParamsSchema, validatorSchema, responseSchema };
+  const runtimeConfig: PaginateRuntimeConfig<TSchema> = {
+    paginationType: config.paginationType,
+    ...(config.paginationType === 'CURSOR' ? { cursorProperty: `${config.cursorProperty}` } : {}),
+    dataSchema: config.dataSchema,
+    selectable: selectableStrings,
+    decorative: [...decorativeSet],
+    sortable: [...allowedSortable],
+    filterable: Object.fromEntries(
+      Array.from(filterable, ([field, def]) => [field, { type: def.type, ops: [...def.ops] }]),
+    ),
+    defaultSortBy: (config.defaultSortBy ?? []).map((s) => ({
+      property: `${s.property}`,
+      direction: s.direction,
+    })),
+    defaultSelect: effectiveConfig.defaultSelect,
+    defaultLimit: config.defaultLimit,
+    maxLimit: config.maxLimit,
+  };
+
+  return { config: runtimeConfig, queryParamsSchema, validatorSchema, responseSchema };
 }
