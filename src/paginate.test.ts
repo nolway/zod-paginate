@@ -2873,3 +2873,55 @@ describe('PathValue and filterable typing', () => {
     expect(p.queryParamsSchema().safeParse({ filter: 'duration:$gt:10' }).success).toBe(true);
   });
 });
+
+describe('paginate: runtime config', () => {
+  it('exposes the config with defaults filled in', () => {
+    const dataSchema = z.object({
+      id: z.number(),
+      name: z.string(),
+      meta: z.object({ a: z.number() }),
+    });
+    const p = paginate({
+      paginationType: 'CURSOR',
+      cursorProperty: 'id',
+      dataSchema,
+      selectable: ['id', 'name', 'meta'],
+      filterable: { name: { type: 'string', ops: ['$eq', '$ilike'] } },
+      defaultSelect: '*',
+      defaultLimit: 10,
+      maxLimit: 50,
+    });
+
+    expect(p.config).toEqual({
+      paginationType: 'CURSOR',
+      cursorProperty: 'id',
+      dataSchema,
+      selectable: ['id', 'name', 'meta'],
+      decorative: [],
+      sortable: [],
+      filterable: { name: { type: 'string', ops: ['$eq', '$ilike'] } },
+      defaultSortBy: [],
+      defaultSelect: '*',
+      defaultLimit: 10,
+      maxLimit: 50,
+    });
+  });
+
+  it('has no cursorProperty in LIMIT_OFFSET mode', () => {
+    const p = paginate({
+      paginationType: 'LIMIT_OFFSET',
+      dataSchema: z.object({ id: z.number() }),
+      selectable: ['id'],
+      sortable: ['id'],
+      defaultSortBy: [{ property: 'id', direction: 'ASC' }],
+      defaultSelect: ['id'],
+      defaultLimit: 10,
+      maxLimit: 50,
+    });
+
+    expect(p.config).not.toHaveProperty('cursorProperty');
+    expect(p.config.sortable).toEqual(['id']);
+    expect(p.config.defaultSortBy).toEqual([{ property: 'id', direction: 'ASC' }]);
+    expect(p.config.defaultSelect).toEqual(['id']);
+  });
+});

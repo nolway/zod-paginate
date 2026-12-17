@@ -2310,3 +2310,32 @@ describe('select queryParamsSchema with an extra shape', () => {
     expect(paths).toContain('select');
   });
 });
+
+describe('select runtime config', () => {
+  it('exposes the config with defaults filled in', () => {
+    const dataSchema = z.object({ id: z.number(), name: z.string() });
+    const s = select({ dataSchema, selectable: ['id', 'name'], defaultSelect: ['id'] });
+
+    expect(s.config).toEqual({
+      dataSchema,
+      selectable: ['id', 'name'],
+      decorative: [],
+      defaultSelect: ['id'],
+      responseType: 'many',
+    });
+  });
+
+  it('keeps decorative fields and the response type', () => {
+    const s = select({
+      dataSchema: z.object({ id: z.number(), image: z.string() }),
+      selectable: ['id', 'image'],
+      decorative: ['image'],
+      defaultSelect: '*',
+      responseType: 'one',
+    });
+
+    expect(s.config.decorative).toEqual(['image']);
+    expect(s.config.defaultSelect).toBe('*');
+    expect(s.config.responseType).toBe('one');
+  });
+});

@@ -225,6 +225,24 @@ export interface UntypedSelectableConfig {
   defaultSelect: readonly string[] | '*';
 }
 
+/**
+ * Untyped snapshot of the selection part of a config, shared by `select()` and `paginate()`.
+ * Lets tooling (test generators, docs...) inspect what a route accepts.
+ */
+export interface SelectableRuntimeConfig<TSchema extends DataSchema = DataSchema> {
+  dataSchema: TSchema;
+  selectable: readonly string[];
+  decorative: readonly string[];
+  defaultSelect: readonly string[] | '*';
+}
+
+/** Untyped snapshot of the config given to `select()`, with defaults filled in. */
+export interface SelectRuntimeConfig<
+  TSchema extends DataSchema = DataSchema,
+> extends SelectableRuntimeConfig<TSchema> {
+  responseType: SelectResponseType;
+}
+
 /* ---------------------------------- */
 /* Allowlist helpers */
 /* ---------------------------------- */
@@ -1088,6 +1106,8 @@ export interface SelectResult<
   TSelectable extends AllowedSelectablePath<TSchema> = AllowedSelectablePath<TSchema>,
   TResponseType extends SelectResponseType = SelectResponseType,
 > {
+  /** Runtime snapshot of the config this selector was built from. */
+  config: SelectRuntimeConfig<TSchema>;
   queryParamsSchema: {
     (): z.ZodType<SelectQueryParams<TSchema, TSelectable, TResponseType>>;
     <TExtraShape extends z.ZodRawShape>(
@@ -1399,6 +1419,13 @@ export function select<
   }
 
   return {
+    config: {
+      dataSchema: config.dataSchema,
+      selectable: selectableStrings,
+      decorative: [...decorativeSet],
+      defaultSelect: effectiveConfig.defaultSelect,
+      responseType,
+    },
     queryParamsSchema,
     validatorSchema,
     responseSchema,
