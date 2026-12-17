@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.3.0](https://github.com/nolway/zod-paginate/compare/v2.2.0...v2.3.0) (2026-12-17)
+
+
+### Features
+
+* add testing utils ([82f1913](https://github.com/nolway/zod-paginate/commit/82f19136a6f027b1df599d39e2f5ea9be23d9004))
+
+
+### Bug Fixes
+
+* runtime iso behavior ([fd19ac5](https://github.com/nolway/zod-paginate/commit/fd19ac5761972eb3b99c25ee8570a509a550adc7))
+
 ## [2.2.0](https://github.com/nolway/zod-paginate/compare/v2.1.0...v2.2.0) (2026-11-30)
 
 
